@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QApplication, QMainWindow, QLabel, QWidget, QVBoxL
 from PySide6.QtCore import Qt
 from scipy.spatial import cKDTree
 from PIL import Image
+from art import tprint
 
 # ==========================================
 # PART 1: THE GUI EDITOR CLASS
@@ -38,7 +39,7 @@ class PolygonEditor(QMainWindow):
         self.info_label = QLabel()
         self.info_label.setStyleSheet("background-color: #333; color: #EEE; padding: 5px; font-weight: bold;")
         self.info_label.setText(
-            "CONTROLS: [Left Drag]: Move | [Hover+Del]: Delete | [Right Click]: Save | [Wheel]: Zoom"
+            "CONTROLS: [Left Drag]: Move | [Hover+Del]: Delete | [Ctrl+S]: Save | [Wheel]: Zoom"
         )
         layout.addWidget(self.info_label)
 
@@ -150,6 +151,9 @@ class PolygonEditor(QMainWindow):
             if target is not None:
                 self.delete_point(target)
                 event.accept()
+        elif event.modifiers() & Qt.ControlModifier and event.key() == Qt.Key_S:
+            self.save_json()
+            event.accept()
         elif event.key() == Qt.Key_Escape:
             self.close()
         else:
@@ -165,10 +169,6 @@ class PolygonEditor(QMainWindow):
         self.update_visuals()
 
     def on_mouse_click(self, event):
-        if event.button() == Qt.RightButton:
-            self.save_json()
-            return
-
         if event.button() == Qt.LeftButton:
             if self.drag_index is not None:
                 # Drop
@@ -266,6 +266,7 @@ def cli_menu(pairs):
     while True:
         # Clear screen (optional, remove if you want history)
         os.system('cls' if os.name == 'nt' else 'clear')
+        tprint("Polygon Editor")
         
         print("="*50)
         print(f" Found {len(pairs)} Image/JSON pairs")
@@ -322,14 +323,14 @@ if __name__ == '__main__':
             app = QApplication(sys.argv)
             window = PolygonEditor(img_path, json_path)
             window.show()
-            sys.exit(app.exec_())
+            sys.exit(app.exec())
         except (IndexError, ValueError):
             print("Error: Internal CLI usage incorrect.")
             sys.exit(1)
 
     # Otherwise, we are in "Menu Mode"
     else:
-        parser = argparse.ArgumentParser(description="Batch Polygon Editor CLI")
+        parser = argparse.ArgumentParser(description="Polygon Editor CLI")
         parser.add_argument("img_dir", help="Directory containing images")
         parser.add_argument("json_dir", help="Directory containing JSON files")
         args = parser.parse_args()
@@ -341,6 +342,6 @@ if __name__ == '__main__':
         pairs = get_pairs(args.img_dir, args.json_dir)
         
         if not pairs:
-            print("No matching pairs found (Filename must match, e.g., abc.jpg and abc.json)")
+            print("No matching image and JSON filename pairs found")
         else:
             cli_menu(pairs)
