@@ -4,12 +4,17 @@ import os
 import argparse
 import subprocess
 import numpy as np
+import copy
 import pyqtgraph as pg
 from PySide6.QtWidgets import QApplication, QMainWindow, QLabel, QWidget, QVBoxLayout
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from scipy.spatial import cKDTree
 from PIL import Image
-from art import tprint
+try:
+    from art import tprint
+except ImportError:
+    # Fallback if art library isn't installed
+    def tprint(text): print(text)
 
 # ==========================================
 # PART 1: THE GUI EDITOR CLASS
@@ -39,7 +44,7 @@ class PolygonEditor(QMainWindow):
         self.info_label = QLabel()
         self.info_label.setStyleSheet("background-color: #333; color: #EEE; padding: 5px; font-weight: bold;")
         self.info_label.setText(
-            "CONTROLS: [Left Drag]: Move | [Hover+Del]: Delete | [Ctrl+S]: Save | [Wheel]: Zoom"
+            "CONTROLS: [Drag]: Move | [Hover+Del]: Delete | [Ctrl+Z]: Undo | [Ctrl+Y]: Redo | [Ctrl+S]: Save"
         )
         layout.addWidget(self.info_label)
 
@@ -64,6 +69,11 @@ class PolygonEditor(QMainWindow):
         self.drag_index = None
         self.hover_index = None
         self.kd_tree = None
+        
+        # --- UNDO / REDO STATE ---
+        self.undo_stack = []
+        self.redo_stack = []
+        self.max_history = 30  # Limit to last 30 actions to prevent memory issues
         
         self.rebuild_plot_data()
         self.update_visuals()
@@ -145,15 +155,93 @@ class PolygonEditor(QMainWindow):
 
         self.scatter_item.setData(x=xs, y=ys, brush=brushes)
 
+    # --- UNDO / REDO LOGIC ---
+    def save_snapshot(self):
+        """Saves the current state of polygons to the undo stack."""
+        # Deep copy is essential here because list of lists is mutable
+        state = copy.deepcopy(self.polygons)
+        self.undo_stack.append(state)
+        
+        # Enforce History Limit
+        if len(self.undo_stack) > self.max_history:
+            self.undo_stack.pop(0)
+            
+        # Clear redo stack because we branched off into a new timeline
+        self.redo_stack.clear()
+
+    def perform_undo(self):
+        if not self.undo_stack:
+            print("Nothing to undo.")
+            return
+
+        # Save current state to redo stack before reverting
+        current_state = copy.deepcopy(self.polygons)
+        self.redo_stack.append(current_state)
+
+        # Pop previous state
+        prev_state = self.undo_stack.pop()
+        self.polygons = prev_state
+        
+        # Reset selection states
+        self.drag_index = None
+        self.hover_index = None
+        self.view_box.setMouseEnabled(x=True, y=True)
+
+        # Refresh
+        self.rebuild_plot_data()
+        self.update_visuals()
+        print("Undone.")
+
+    def perform_redo(self):
+        if not self.redo_stack:
+            print("Nothing to redo.")
+            return
+
+        # Save current state to undo stack
+        current_state = copy.deepcopy(self.polygons)
+        self.undo_stack.append(current_state)
+
+        # Pop future state
+        next_state = self.redo_stack.pop()
+        self.polygons = next_state
+        
+        # Reset selection
+        self.drag_index = None
+        self.hover_index = None
+        self.view_box.setMouseEnabled(x=True, y=True)
+
+        # Refresh
+        self.rebuild_plot_data()
+        self.update_visuals()
+        print("Redone.")
+
+    # --- INPUT HANDLING ---
     def keyPressEvent(self, event):
+        # DELETE
         if event.key() in [Qt.Key_Backspace, Qt.Key_Delete]:
             target = self.drag_index if self.drag_index is not None else self.hover_index
             if target is not None:
+                self.save_snapshot() # <--- SAVE STATE
                 self.delete_point(target)
                 event.accept()
+        
+        # UNDO (Ctrl + Z)
+        elif (event.modifiers() & Qt.ControlModifier) and event.key() == Qt.Key_Z:
+            self.perform_undo()
+            event.accept()
+
+        # REDO (Ctrl + Y) or (Ctrl + Shift + Z)
+        elif (event.modifiers() & Qt.ControlModifier) and \
+             (event.key() == Qt.Key_Y or (event.modifiers() & Qt.ShiftModifier and event.key() == Qt.Key_Z)):
+            self.perform_redo()
+            event.accept()
+
+        # SAVE (Ctrl + S)
         elif event.modifiers() & Qt.ControlModifier and event.key() == Qt.Key_S:
             self.save_json()
             event.accept()
+            
+        # EXIT
         elif event.key() == Qt.Key_Escape:
             self.close()
         else:
@@ -176,8 +264,10 @@ class PolygonEditor(QMainWindow):
                 self.view_box.setMouseEnabled(x=True, y=True)
                 self.update_visuals()
                 return
+            
             # Grab
             if self.hover_index is not None:
+                self.save_snapshot() # <--- SAVE STATE BEFORE MODIFICATION
                 self.drag_index = self.hover_index
                 self.view_box.setMouseEnabled(x=False, y=False)
                 event.accept()
@@ -216,11 +306,43 @@ class PolygonEditor(QMainWindow):
                     self.update_visuals()
 
     def save_json(self):
+        # Update source dict
+        # We need to be careful: self.polygons stores the lists, 
+        # but if we undid/redid, we replaced the lists with new objects.
+        # We must sync self.data['shapes'] to point to the current self.polygons
+        
+        # Reconstruct shapes list in data
+        new_shapes = []
+        # Assuming order didn't change for this simple editor (no add/remove polygons, only points)
+        # If you deleted points, self.polygons structure is still valid
+        
+        # Simple syncing strategy:
+        # Since self.polygons is just a list of list of points, we can rebuild the JSON structure
+        # mapping 1:1 if we assume no polygons were deleted entirely.
+        
+        # Robust way: Clear old points, insert new ones
+        current_shapes_idx = 0
+        
+        # We need to map our current self.polygons back into self.data['shapes']
+        # This is slightly complex if we want to preserve other tags in JSON.
+        # Strategy: Iterate over existing json shapes, if it's a polygon, take from self.polygons
+        
+        poly_iter = iter(self.polygons)
+        for shape in self.data.get('shapes', []):
+            if shape.get('shape_type') == 'polygon':
+                try:
+                    shape['points'] = next(poly_iter)
+                except StopIteration:
+                    # Should not happen unless logic error
+                    pass
+        
         with open(self.json_path, 'w') as f:
             json.dump(self.data, f, indent=2)
         print(f"Saved to {os.path.basename(self.json_path)}")
         self.info_label.setText(f"SAVED: {os.path.basename(self.json_path)}")
         self.info_label.setStyleSheet("background-color: green; color: white; padding: 5px; font-weight: bold;")
+        QTimer.singleShot(2000, lambda: self.info_label.setText("CONTROLS: [Drag]: Move | [Hover+Del]: Delete | [Ctrl+Z]: Undo | [Ctrl+Y]: Redo | [Ctrl+S]: Save"))
+        QTimer.singleShot(2000, lambda: self.info_label.setStyleSheet("background-color: #333; color: #EEE; padding: 5px; font-weight: bold;"))
 
 
 # ==========================================
@@ -228,32 +350,27 @@ class PolygonEditor(QMainWindow):
 # ==========================================
 
 def get_pairs(img_dir, json_dir):
-    """Scans folders and pairs files by name (ignoring extension)"""
     img_extensions = {'.jpg', '.jpeg', '.png', '.bmp', '.tif', '.tiff'}
     
-    # Get valid image files
-    try:
-        img_files = {
-            os.path.splitext(f)[0]: os.path.join(img_dir, f) 
-            for f in os.listdir(img_dir) 
-            if os.path.splitext(f)[1].lower() in img_extensions
-        }
-    except FileNotFoundError:
+    if not os.path.exists(img_dir):
         print(f"Error: Directory not found: {img_dir}")
         sys.exit(1)
-
-    # Get json files (we look for anything .json)
-    try:
-        json_files = {
-            os.path.splitext(f)[0]: os.path.join(json_dir, f) 
-            for f in os.listdir(json_dir) 
-            if f.endswith('.json')
-        }
-    except FileNotFoundError:
+    if not os.path.exists(json_dir):
         print(f"Error: Directory not found: {json_dir}")
         sys.exit(1)
 
-    # Find intersection
+    img_files = {
+        os.path.splitext(f)[0]: os.path.join(img_dir, f) 
+        for f in os.listdir(img_dir) 
+        if os.path.splitext(f)[1].lower() in img_extensions
+    }
+
+    json_files = {
+        os.path.splitext(f)[0]: os.path.join(json_dir, f) 
+        for f in os.listdir(json_dir) 
+        if f.endswith('.json')
+    }
+
     common_names = sorted(list(set(img_files.keys()) & set(json_files.keys())))
     
     pairs = []
@@ -264,7 +381,6 @@ def get_pairs(img_dir, json_dir):
 
 def cli_menu(pairs):
     while True:
-        # Clear screen (optional, remove if you want history)
         os.system('cls' if os.name == 'nt' else 'clear')
         tprint("Polygon Editor")
         
@@ -272,7 +388,6 @@ def cli_menu(pairs):
         print(f" Found {len(pairs)} Image/JSON pairs")
         print("="*50)
         
-        # List items (Paginate if too many, but keeping simple for now)
         for i, (img, _) in enumerate(pairs):
             filename = os.path.basename(img)
             print(f" [{i+1}] {filename}")
@@ -290,15 +405,8 @@ def cli_menu(pairs):
             idx = int(choice) - 1
             if 0 <= idx < len(pairs):
                 img_path, json_path = pairs[idx]
-                
                 print(f"\nLaunching editor for {os.path.basename(img_path)}...")
-                
-                # CALL SUBPROCESS
-                # We call this same script, but with the --edit flag.
-                # This spawns a fresh Python process for the GUI.
-                # When the user closes the GUI, the subprocess ends, and this loop continues.
                 subprocess.run([sys.executable, __file__, "--edit", img_path, json_path])
-                
             else:
                 print("Invalid number.")
                 input("Press Enter to continue...")
@@ -311,9 +419,7 @@ def cli_menu(pairs):
 # ==========================================
 
 if __name__ == '__main__':
-    # Check if we are being called in "Editor Mode" (Subprocess)
     if "--edit" in sys.argv:
-        # Usage: python script.py --edit img_path json_path
         try:
             img_idx = sys.argv.index("--edit") + 1
             json_idx = sys.argv.index("--edit") + 2
@@ -327,17 +433,11 @@ if __name__ == '__main__':
         except (IndexError, ValueError):
             print("Error: Internal CLI usage incorrect.")
             sys.exit(1)
-
-    # Otherwise, we are in "Menu Mode"
     else:
         parser = argparse.ArgumentParser(description="Polygon Editor CLI")
         parser.add_argument("img_dir", help="Directory containing images")
         parser.add_argument("json_dir", help="Directory containing JSON files")
         args = parser.parse_args()
-
-        if not os.path.isdir(args.img_dir) or not os.path.isdir(args.json_dir):
-            print("Error: One or both arguments are not valid directories.")
-            sys.exit(1)
 
         pairs = get_pairs(args.img_dir, args.json_dir)
         
